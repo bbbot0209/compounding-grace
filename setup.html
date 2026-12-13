@@ -1,0 +1,301 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Compounding Grace — setup</title>
+<style>body{font-family:-apple-system,system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#1f2340;background:#eceef5}h1{font-weight:500}h2{font-size:17px;margin-top:32px}pre{background:#fff;border:1px solid #d6d9e6;border-radius:10px;padding:12px;max-height:180px;overflow:auto;font-size:12px}button{background:#9a6a12;color:#fff;border:0;border-radius:10px;padding:12px 22px;font-size:16px}</style></head><body>
+<h1>Compounding Grace — setup</h1><p>Tap <b>Copy</b>, then paste into Supabase where the step says.</p>
+<h2>Step 3 — database (SQL Editor → New query → paste → Run)</h2><button onclick="cp(0,this)">Copy</button><pre id="c0">-- Compounding Grace: database setup.
+-- Paste this whole file into Supabase &gt; SQL Editor &gt; New query, then press Run. Safe to run again.
+--
+-- Privacy: every table has Row Level Security. A signed-in person can read and write only
+-- their own rows; nobody else (including other signed-in people) can see them.
+--
+-- Future sharing (prayer circles) is not built. When it is, it adds new tables, e.g.
+--   circles(id, owner_id), circle_members(circle_id, user_id), shared_items(circle_id, user_id, kind, item_id)
+-- plus one extra SELECT policy on user_items for rows a person explicitly shared. Items already
+-- have a stable key (user_id, kind, id) to point at, so nothing below has to change.
+
+-- ------------------------------------------------------------------ prayers
+-- Whole documents: &quot;state&quot; (the staple prayer, people, requests, gratitude, verses) and &quot;log&quot; (days prayed).
+create table if not exists public.user_documents (
+  user_id    uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  kind       text not null check (kind in (&#x27;state&#x27;, &#x27;log&#x27;)),
+  data       jsonb not null,
+  updated_at timestamptz not null default now(),
+  primary key (user_id, kind),
+  constraint user_documents_size check (pg_column_size(data) &lt; 2000000)
+);
+
+-- One row per entry: journal days, prayers for others, younger selves, future entries.
+create table if not exists public.user_items (
+  user_id    uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  kind       text not null check (kind in (&#x27;journal&#x27;, &#x27;others&#x27;, &#x27;past&#x27;, &#x27;future&#x27;)),
+  id         text not null check (char_length(id) between 1 and 100),
+  data       jsonb not null,
+  updated_at timestamptz not null default now(),
+  primary key (user_id, kind, id),
+  constraint user_items_size check (pg_column_size(data) &lt; 500000)
+);
+
+-- ------------------------------------------------------------------ reminders
+create table if not exists public.reminder_settings (
+  user_id      uuid primary key default auth.uid() references auth.users(id) on delete cascade,
+  enabled      boolean not null default false,
+  days         smallint[] not null default &#x27;{0,1,2,3,4,5,6}&#x27; check (days &lt;@ &#x27;{0,1,2,3,4,5,6}&#x27;::smallint[]),  -- 0 = Sunday
+  remind_at    time not null default &#x27;07:00&#x27;,
+  timezone     text not null default &#x27;UTC&#x27; check (char_length(timezone) between 1 and 64),
+  last_sent_on date,                -- the person&#x27;s local date of the last reminder (prevents repeats)
+  updated_at   timestamptz not null default now()
+);
+create index if not exists reminder_settings_enabled_idx on public.reminder_settings (enabled) where enabled;
+
+create table if not exists public.push_subscriptions (
+  id           bigint generated always as identity primary key,
+  user_id      uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  endpoint     text not null check (endpoint like &#x27;https://%&#x27;),
+  p256dh       text not null,
+  auth         text not null,
+  user_agent   text,
+  created_at   timestamptz not null default now(),
+  last_used_at timestamptz,
+  unique (user_id, endpoint)
+);
+create index if not exists push_subscriptions_user_idx on public.push_subscriptions (user_id);
+
+-- Server-only values (reminder signing keys, the scheduler&#x27;s password). No policies at all:
+-- only the server (service role) can read it. Nobody using the app can.
+create table if not exists public.server_secrets (
+  name  text primary key,
+  value text not null
+);
+
+-- ------------------------------------------------------------------ row level security
+alter table public.user_documents     enable row level security;
+alter table public.user_items         enable row level security;
+alter table public.reminder_settings  enable row level security;
+alter table public.push_subscriptions enable row level security;
+alter table public.server_secrets     enable row level security;
+
+revoke all on public.user_documents, public.user_items, public.reminder_settings, public.push_subscriptions, public.server_secrets from anon;
+revoke all on public.server_secrets from authenticated;
+grant select, insert, update, delete on public.user_documents, public.user_items, public.reminder_settings, public.push_subscriptions to authenticated;
+
+do $$
+declare t text;
+begin
+  foreach t in array array[&#x27;user_documents&#x27;, &#x27;user_items&#x27;, &#x27;reminder_settings&#x27;, &#x27;push_subscriptions&#x27;] loop
+    execute format(&#x27;drop policy if exists &quot;own rows: read&quot; on public.%I&#x27;, t);
+    execute format(&#x27;drop policy if exists &quot;own rows: add&quot; on public.%I&#x27;, t);
+    execute format(&#x27;drop policy if exists &quot;own rows: change&quot; on public.%I&#x27;, t);
+    execute format(&#x27;drop policy if exists &quot;own rows: remove&quot; on public.%I&#x27;, t);
+    execute format(&#x27;create policy &quot;own rows: read&quot; on public.%I for select to authenticated using ((select auth.uid()) = user_id)&#x27;, t);
+    execute format(&#x27;create policy &quot;own rows: add&quot; on public.%I for insert to authenticated with check ((select auth.uid()) = user_id)&#x27;, t);
+    execute format(&#x27;create policy &quot;own rows: change&quot; on public.%I for update to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id)&#x27;, t);
+    execute format(&#x27;create policy &quot;own rows: remove&quot; on public.%I for delete to authenticated using ((select auth.uid()) = user_id)&#x27;, t);
+  end loop;
+end $$;
+</pre>
+<h2>Step 9 — reminder function code (Edge Functions → Via Editor, name it: reminders)</h2><button onclick="cp(1,this)">Copy</button><pre id="c1">// Compounding Grace: daily reminder notifications (Supabase Edge Function &quot;reminders&quot;).
+//
+// Actions (POST JSON body):
+//   {&quot;action&quot;:&quot;public-key&quot;}  -&gt; the public key browsers need to subscribe (made once, on first use)
+//   {&quot;action&quot;:&quot;test&quot;}        -&gt; sends a test reminder to the signed-in caller&#x27;s devices
+//   {&quot;action&quot;:&quot;send-due&quot;}    -&gt; called every 5 minutes by the scheduler (reminders.sql); needs x-cron-secret
+//
+// Deploy with &quot;Verify JWT&quot; OFF: the scheduler authenticates with its own secret, and the
+// test action checks the caller&#x27;s sign-in itself.
+// The signing keys (VAPID) are generated here on first use and kept in the private
+// server_secrets table; nothing secret lives in the app or in this file.
+
+import { createClient } from &quot;npm:@supabase/supabase-js@2&quot;;
+import webpush from &quot;npm:web-push@3.6.7&quot;;
+
+const SITE_URL = Deno.env.get(&quot;SITE_URL&quot;) ?? &quot;https://bbbot0209.github.io/compounding-grace/&quot;;
+const TITLE = &quot;Compounding Grace&quot;;
+const BODY = &quot;Time to pray. Grace upon grace.&quot;;
+const WINDOW_MINUTES = 60; // a reminder can still go out this long after its time (if the scheduler was late)
+
+const CORS = {
+  &quot;Access-Control-Allow-Origin&quot;: &quot;*&quot;,
+  &quot;Access-Control-Allow-Headers&quot;: &quot;authorization, x-client-info, apikey, content-type&quot;,
+  &quot;Access-Control-Allow-Methods&quot;: &quot;POST, OPTIONS&quot;,
+};
+const json = (body: unknown, status = 200) =&gt;
+  new Response(JSON.stringify(body), { status, headers: { ...CORS, &quot;Content-Type&quot;: &quot;application/json&quot; } });
+
+// deno-lint-ignore no-explicit-any
+type Admin = any;
+const admin = (): Admin =&gt;
+  createClient(Deno.env.get(&quot;SUPABASE_URL&quot;)!, Deno.env.get(&quot;SUPABASE_SERVICE_ROLE_KEY&quot;)!, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+// ---------------------------------------------------------------- keys
+const b64url = (buf: ArrayBuffer | Uint8Array) =&gt;
+  btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, &quot;-&quot;).replace(/\//g, &quot;_&quot;).replace(/=+$/, &quot;&quot;);
+const fromB64url = (s: string) =&gt; Uint8Array.from(atob(s.replace(/-/g, &quot;+&quot;).replace(/_/g, &quot;/&quot;) + &quot;=&quot;.repeat((4 - s.length % 4) % 4)), (c) =&gt; c.charCodeAt(0));
+
+export async function makeVapidKeys() {
+  const kp = await crypto.subtle.generateKey({ name: &quot;ECDSA&quot;, namedCurve: &quot;P-256&quot; }, true, [&quot;sign&quot;, &quot;verify&quot;]);
+  const jwk = await crypto.subtle.exportKey(&quot;jwk&quot;, kp.privateKey);
+  const pub = new Uint8Array(65);
+  pub[0] = 4;
+  pub.set(fromB64url(jwk.x!), 1);
+  pub.set(fromB64url(jwk.y!), 33);
+  return { publicKey: b64url(pub), privateKey: jwk.d! };
+}
+
+async function secret(db: Admin, name: string): Promise&lt;string | null&gt; {
+  const { data, error } = await db.from(&quot;server_secrets&quot;).select(&quot;value&quot;).eq(&quot;name&quot;, name).maybeSingle();
+  if (error) throw error;
+  return data?.value ?? null;
+}
+
+async function vapid(db: Admin) {
+  let pub = await secret(db, &quot;vapid_public_key&quot;), priv = await secret(db, &quot;vapid_private_key&quot;);
+  if (!pub || !priv) {
+    const k = await makeVapidKeys();
+    // first writer wins if two requests race; then read back what was stored
+    await db.from(&quot;server_secrets&quot;).upsert([
+      { name: &quot;vapid_public_key&quot;, value: k.publicKey },
+      { name: &quot;vapid_private_key&quot;, value: k.privateKey },
+    ], { onConflict: &quot;name&quot;, ignoreDuplicates: true });
+    pub = await secret(db, &quot;vapid_public_key&quot;);
+    priv = await secret(db, &quot;vapid_private_key&quot;);
+  }
+  return { publicKey: pub!, privateKey: priv! };
+}
+
+// ---------------------------------------------------------------- time
+const DOW: Record&lt;string, number&gt; = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+/** The person&#x27;s local weekday (0 = Sunday), date (YYYY-MM-DD), and minutes past midnight. */
+export function localNow(timeZone: string, now = new Date()) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat(&quot;en-US&quot;, {
+      timeZone, weekday: &quot;short&quot;, year: &quot;numeric&quot;, month: &quot;2-digit&quot;, day: &quot;2-digit&quot;,
+      hour: &quot;2-digit&quot;, minute: &quot;2-digit&quot;, hourCycle: &quot;h23&quot;,
+    }).formatToParts(now).map((p) =&gt; [p.type, p.value]),
+  );
+  return {
+    dow: DOW[parts.weekday],
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    minutes: Number(parts.hour) * 60 + Number(parts.minute),
+  };
+}
+
+export interface Setting { user_id: string; enabled: boolean; days: number[]; remind_at: string; timezone: string; last_sent_on: string | null }
+
+/** If this reminder is due right now, the local date to mark it sent; otherwise null. */
+export function dueDate(s: Setting, now = new Date()): string | null {
+  if (!s.enabled) return null;
+  let local;
+  try { local = localNow(s.timezone || &quot;UTC&quot;, now); } catch { local = localNow(&quot;UTC&quot;, now); }
+  const [h, m] = String(s.remind_at).split(&quot;:&quot;).map(Number);
+  const at = h * 60 + m;
+  if (!(s.days || []).includes(local.dow)) return null;
+  if (local.minutes &lt; at || local.minutes &gt;= at + WINDOW_MINUTES) return null;
+  if (s.last_sent_on === local.date) return null;
+  return local.date;
+}
+
+// ---------------------------------------------------------------- sending
+async function pushTo(db: Admin, userId: string, payload: Record&lt;string, string&gt;) {
+  const { data: subs, error } = await db.from(&quot;push_subscriptions&quot;).select(&quot;id, endpoint, p256dh, auth&quot;).eq(&quot;user_id&quot;, userId);
+  if (error) throw error;
+  let sent = 0;
+  for (const s of subs ?? []) {
+    try {
+      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, JSON.stringify(payload), { TTL: 3600 });
+      sent++;
+      await db.from(&quot;push_subscriptions&quot;).update({ last_used_at: new Date().toISOString() }).eq(&quot;id&quot;, s.id);
+    } catch (e) {
+      const code = (e as { statusCode?: number }).statusCode;
+      if (code === 404 || code === 410) await db.from(&quot;push_subscriptions&quot;).delete().eq(&quot;id&quot;, s.id); // device unsubscribed
+      else console.error(&quot;push failed&quot;, code, (e as Error).message);
+    }
+  }
+  return sent;
+}
+
+async function sendDue(db: Admin) {
+  const { data: rows, error } = await db.from(&quot;reminder_settings&quot;)
+    .select(&quot;user_id, enabled, days, remind_at, timezone, last_sent_on&quot;).eq(&quot;enabled&quot;, true);
+  if (error) throw error;
+  let users = 0, devices = 0;
+  for (const s of (rows ?? []) as Setting[]) {
+    const date = dueDate(s);
+    if (!date) continue;
+    // claim it first, so an overlapping run never sends twice
+    const { data: claimed } = await db.from(&quot;reminder_settings&quot;).update({ last_sent_on: date })
+      .eq(&quot;user_id&quot;, s.user_id).or(`last_sent_on.is.null,last_sent_on.neq.${date}`).select(&quot;user_id&quot;);
+    if (!claimed?.length) continue;
+    users++;
+    devices += await pushTo(db, s.user_id, { title: TITLE, body: BODY, url: SITE_URL, tag: &quot;daily-prayer&quot; });
+  }
+  return { users, devices };
+}
+
+// ---------------------------------------------------------------- handler
+export async function handler(req: Request): Promise&lt;Response&gt; {
+  if (req.method === &quot;OPTIONS&quot;) return new Response(&quot;ok&quot;, { headers: CORS });
+  if (req.method !== &quot;POST&quot;) return json({ error: &quot;POST only&quot; }, 405);
+  let body: { action?: string } = {};
+  try { body = await req.json(); } catch { /* empty body */ }
+  const db = admin();
+  try {
+    const keys = await vapid(db);
+    if (body.action === &quot;public-key&quot;) return json({ key: keys.publicKey });
+    webpush.setVapidDetails(SITE_URL.startsWith(&quot;https://&quot;) ? SITE_URL : &quot;mailto:reminders@example.com&quot;, keys.publicKey, keys.privateKey);
+
+    if (body.action === &quot;send-due&quot;) {
+      const expected = await secret(db, &quot;cron_secret&quot;);
+      if (!expected || req.headers.get(&quot;x-cron-secret&quot;) !== expected) return json({ error: &quot;not allowed&quot; }, 401);
+      return json(await sendDue(db));
+    }
+    if (body.action === &quot;test&quot;) {
+      const token = (req.headers.get(&quot;Authorization&quot;) ?? &quot;&quot;).replace(/^Bearer\s+/i, &quot;&quot;);
+      const { data, error } = await db.auth.getUser(token);
+      if (error || !data?.user) return json({ error: &quot;sign in first&quot; }, 401);
+      const sent = await pushTo(db, data.user.id, { title: TITLE, body: &quot;This is how your daily reminder will look.&quot;, url: SITE_URL, tag: &quot;test&quot; });
+      return json({ sent });
+    }
+    return json({ error: &quot;unknown action&quot; }, 400);
+  } catch (e) {
+    console.error(e);
+    return json({ error: &quot;server error&quot; }, 500);
+  }
+}
+
+if (Deno.env.get(&quot;CG_NO_SERVE&quot;) !== &quot;1&quot;) Deno.serve(handler);
+</pre>
+<h2>Step 11 — reminder schedule (SQL Editor; replace YOUR-PROJECT-URL first)</h2><button onclick="cp(2,this)">Copy</button><pre id="c2">-- Compounding Grace: send daily reminders.
+-- Run this AFTER the &quot;reminders&quot; Edge Function is deployed (see SETUP.md).
+-- Before running: replace YOUR-PROJECT-URL below with your Project URL
+-- (looks like https://abcdefghijkl.supabase.co, no slash at the end).
+-- Safe to run again.
+
+create extension if not exists pg_cron;
+create extension if not exists pg_net with schema extensions;
+
+-- A random password only the scheduler and the function know (created once).
+insert into public.server_secrets (name, value)
+values (&#x27;cron_secret&#x27;, replace(gen_random_uuid()::text || gen_random_uuid()::text, &#x27;-&#x27;, &#x27;&#x27;))
+on conflict (name) do nothing;
+
+-- Every 5 minutes, ask the function to send any reminders that are due.
+-- The function works out each person&#x27;s own days, time, and time zone.
+select cron.unschedule(jobid) from cron.job where jobname = &#x27;compounding-grace-reminders&#x27;;
+select cron.schedule(
+  &#x27;compounding-grace-reminders&#x27;,
+  &#x27;*/5 * * * *&#x27;,
+  $job$
+    select net.http_post(
+      url     := &#x27;YOUR-PROJECT-URL/functions/v1/reminders&#x27;,
+      headers := jsonb_build_object(
+                   &#x27;Content-Type&#x27;, &#x27;application/json&#x27;,
+                   &#x27;x-cron-secret&#x27;, (select value from public.server_secrets where name = &#x27;cron_secret&#x27;)),
+      body    := &#x27;{&quot;action&quot;:&quot;send-due&quot;}&#x27;::jsonb
+    );
+  $job$
+);
+</pre>
+
+<script>function cp(i,b){navigator.clipboard.writeText(document.getElementById('c'+i).innerText).then(()=>{b.textContent='Copied ✓';setTimeout(()=>b.textContent='Copy',2000)})}</script></body></html>
