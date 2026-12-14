@@ -76,6 +76,7 @@ alter table public.server_secrets     enable row level security;
 revoke all on public.user_documents, public.user_items, public.reminder_settings, public.push_subscriptions, public.server_secrets from anon;
 revoke all on public.server_secrets from authenticated;
 grant select, insert, update, delete on public.user_documents, public.user_items, public.reminder_settings, public.push_subscriptions to authenticated;
+grant all on public.user_documents, public.user_items, public.reminder_settings, public.push_subscriptions, public.server_secrets to service_role;
 
 do $$
 declare t text;
