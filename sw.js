@@ -1,5 +1,5 @@
 /* Compounding Grace service worker: works offline, shows daily reminders. */
-const VERSION = "cg-v1";
+const VERSION = "cg-v2";
 const SHELL = ["./", "index.html", "styles.css", "platform.js", "app.js", "config.js", "manifest.webmanifest",
   "vendor/jszip.min.js", "vendor/supabase.js", "icons/icon.svg", "icons/icon-192.png", "icons/apple-touch-icon.png"];
 const FONTS = "cg-fonts-v1";
